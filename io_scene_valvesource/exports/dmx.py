@@ -37,6 +37,20 @@ def _dedup_pairs(flat):
     return list(seen), indices
 
 
+_VECTOR_TYPES = (datamodel.Vector2, datamodel.Vector3, datamodel.Vector4, datamodel.Quaternion)
+
+
+def _make_array(values, kind, plain_vectors=False):
+    """Typed DMX array; binary writer accepts plain tuples for vector arrays."""
+    if kind in _VECTOR_TYPES and not plain_vectors:
+        return datamodel.make_vector_array(values, kind)
+    if kind in (float, int, *_VECTOR_TYPES):
+        result = datamodel.make_array([], kind)
+        list.extend(result, values)
+        return result
+    return datamodel.make_array(values, kind)
+
+
 class DmxWriter:
     def __init__(self, reporter, datablock, bake_results, name, dir_path, *,
                  armature, armature_src, exportable_bones, exportable_boneNames,
@@ -140,13 +154,39 @@ class DmxWriter:
         self._write_physics_shapes(bench)
         self._write_vca_bones()
 
-        combination_operator = self._setup_flex(bench)
-        if not combination_operator and self.bake_results and self.bake_results[0].vertex_animations:
-            combination_operator = flex.DmxWriteFlexControllers.make_controllers(self.datablock).root["combinationOperator"]
-        if combination_operator:
-            root["combinationOperator"] = combination_operator
+        self.corrective_separator = getCorrectiveShapeSeparator()
+        self.raw_control_names = set()
+        self._flex_mesh_entries = []
+        self.dme_auto_splits = {}
+        combination_operator = None
+        if self.flex_controller_mode == "ADVANCED":
+            combination_operator = self._setup_flex(bench)
+            if not combination_operator and self.bake_results and self.bake_results[0].vertex_animations:
+                combination_operator = flex.DmxWriteFlexControllers.make_controllers(self.datablock).root["combinationOperator"]
+            if combination_operator:
+                root["combinationOperator"] = combination_operator
+        else:
+            dme_objs = [b.src for b in self.bake_results if b.object.type != "ARMATURE" and b.src is not None]
+            self.dme_auto_splits = flex.collect_dme_auto_splits(dme_objs, dm.format_ver, State.compiler)
 
         self._write_meshes(combination_operator, bench)
+
+        if self.flex_controller_mode != "ADVANCED" and (
+            self._flex_mesh_entries or (self.bake_results and self.bake_results[0].vertex_animations)
+        ):
+            flex_warnings: list[str] = []
+            combination_operator = flex.DmxWriteFlexControllers.make_controllers(
+                self.datablock,
+                format_ver=dm.format_ver,
+                compiler=State.compiler,
+                mesh_entries=self._flex_mesh_entries,
+                warnings=flex_warnings,
+            ).root["combinationOperator"]
+            for msg in flex_warnings:
+                self._warning(msg)
+            if combination_operator:
+                root["combinationOperator"] = combination_operator
+                bench.report("Flex setup")
 
         if self.is_anim:
             ad = self.armature.animation_data
@@ -155,6 +195,9 @@ class DmxWriter:
             self._write_embedded_animations(bench)
 
         return self._write_out(bench)
+
+    def _array(self, values, kind):
+        return _make_array(values, kind, not State.use_kv2)
 
     # -- transforms ----------------------------------------------------------
     def _make_transform(self, name, matrix, object_name, scale_divisor=None):
@@ -552,6 +595,7 @@ class DmxWriter:
 
         model_mat = amod_ob.matrix_world.inverted() @ ob.matrix_world
         num_verts = len(ob.data.vertices)
+        unweighted_verts = 0
         progress_step = max(50, num_verts // 100)
 
         exportable_bone_names = {b.name for b in self.exportable_bones}
@@ -605,7 +649,13 @@ class DmxWriter:
                 for link in weights:
                     link[1] *= amod_vg_weight
 
+            if not any(link[1] > 0 for link in weights):
+                unweighted_verts += 1
+
             out.append(weights)
+
+        if unweighted_verts:
+            self._warning(get_id("exporter_warn_unweighted_implicit", True).format(unweighted_verts, bake_result.src.name))
         return out
 
     def resolve_material(self, ob, material_index):
@@ -787,20 +837,20 @@ class DmxWriter:
                     bm.verts.ensure_lookup_table()
                 return bm
 
-            vertex_data[keywords["pos"]] = datamodel.make_vector_array(_rows(positions, 3), datamodel.Vector3)
-            vertex_data[keywords["pos"] + "Indices"] = datamodel.make_array(Indices, int)
+            vertex_data[keywords["pos"]] = self._array(_rows(positions, 3), datamodel.Vector3)
+            vertex_data[keywords["pos"] + "Indices"] = self._array(Indices, int)
 
             if source2 and src_mt != 'COLLISION':
                 self._write_source2_layers(vertex_data, fmt, get_bm, ob, bake, uv_flat)
                 bench.report("Source 2 vertex data")
             else:
                 fmt.append("textureCoordinates")
-                vertex_data["textureCoordinates"] = datamodel.make_vector_array(texco, datamodel.Vector2)
-                vertex_data["textureCoordinatesIndices"] = datamodel.make_array(texcoIndices, int)
+                vertex_data["textureCoordinates"] = self._array(texco, datamodel.Vector2)
+                vertex_data["textureCoordinatesIndices"] = self._array(texcoIndices, int)
 
             if have_weightmap:
-                vertex_data[keywords["weight"]] = datamodel.make_array(jointWeights, float)
-                vertex_data[keywords["weight_indices"]] = datamodel.make_array(jointIndices, int)
+                vertex_data[keywords["weight"]] = self._array(jointWeights, float)
+                vertex_data[keywords["weight_indices"]] = self._array(jointIndices, int)
                 fmt.extend([keywords["weight"], keywords["weight_indices"]])
 
             pulse_streams = {}
@@ -849,13 +899,13 @@ class DmxWriter:
                 for vgroup in cloth_groups:
                     fmt.append(vgroup.name + "$0")
 
-            vertex_data[keywords["norm"]] = datamodel.make_vector_array(norms, datamodel.Vector3)
-            vertex_data[keywords["norm"] + "Indices"] = datamodel.make_array(range(len(norms)), int)
+            vertex_data[keywords["norm"]] = self._array(norms, datamodel.Vector3)
+            vertex_data[keywords["norm"] + "Indices"] = self._array(range(len(norms)), int)
 
             if cloth_groups:
                 for kw in cloth_weights:
-                    vertex_data[kw + "$0"] = datamodel.make_array(cloth_weights[kw], float)
-                    vertex_data[kw + "$0Indices"] = datamodel.make_array(Indices, int)
+                    vertex_data[kw + "$0"] = self._array(cloth_weights[kw], float)
+                    vertex_data[kw + "$0Indices"] = self._array(Indices, int)
 
             bench.report("insert")
 
@@ -895,13 +945,12 @@ class DmxWriter:
 
         for blender_name, dmx_name in uv_layers_to_export:
             uv_set, uv_indices = _dedup_pairs(uv_flat[blender_name])
-            vertex_data[dmx_name] = datamodel.make_vector_array(uv_set, datamodel.Vector2)
-            vertex_data[dmx_name + "Indices"] = datamodel.make_array(uv_indices, int)
+            vertex_data[dmx_name] = self._array(uv_set, datamodel.Vector2)
+            vertex_data[dmx_name + "Indices"] = self._array(uv_indices, int)
             fmt.append(dmx_name)
 
         def make_vertex_layer(name, values, array_type):
-            make = datamodel.make_vector_array if array_type is datamodel.Vector4 else datamodel.make_array
-            vertex_data[name] = make(values, array_type)
+            vertex_data[name] = self._array(values, array_type)
             vertex_data[name + "Indices"] = loop_indices
             fmt.append(name)
 
@@ -955,6 +1004,7 @@ class DmxWriter:
         loop_starts, loop_totals, mat_indices = poly_data
 
         resolved = {}
+        mat_by_name = {}
         bm_face_sets = collections.defaultdict(list)
         for start, total, mat_index in zip(loop_starts, loop_totals, mat_indices):
             res = resolved.get(mat_index)
@@ -963,6 +1013,8 @@ class DmxWriter:
                     res = ("no_material", True)
                 else:
                     res = self.resolve_material(ob, mat_index)
+                    mat_id = ob.material_slots[mat_index].material if len(ob.material_slots) > mat_index else None
+                    mat_by_name.setdefault(res[0], mat_id)
                 resolved[mat_index] = res
             mat_name, mat_ok = res
             if not mat_ok:
@@ -975,14 +1027,14 @@ class DmxWriter:
             material_elem = materials.get(mat_name)
             if not material_elem:
                 materials[mat_name] = material_elem = dm.add_element(mat_name, "DmeMaterial", id=mat_name + "mat")
-                matdata = ob.data.materials.get(mat_name)
+                matdata = mat_by_name.get(mat_name)
                 mat_path = get_material_path(bpy.context.scene, matdata)
                 material_elem["mtlName"] = os.path.join(mat_path, mat_name).replace("\\", "/")
 
             face_set = dm.add_element(mat_name, "DmeFaceSet", id=bake.name + mat_name + "faces")
             face_sets[mat_name] = face_set
             face_set["material"] = material_elem
-            face_set["faces"] = datamodel.make_array(indices, int)
+            face_set["faces"] = self._array(indices, int)
 
         DmeMesh["faceSets"] = datamodel.make_array(list(face_sets.values()), datamodel.Element)
 
@@ -1018,9 +1070,13 @@ class DmxWriter:
             bake_flex_mode = getattr(getattr(bake.src, 'vs', None), 'flex_controller_mode', 'DME')
             if self.flex_controller_mode == 'ADVANCED':
                 bake_flex_mode = 'ADVANCED'
-            dme_corrective_names = get_dme_corrective_delta_names(bake.src) if bake_flex_mode == 'DME' else None
-            dme_delta_map = get_dme_delta_name_map(bake.src) if bake_flex_mode == 'DME' else None
+            dme_corrective_components = get_dme_corrective_components(bake.src) if bake_flex_mode == 'DME' else {}
+            dme_corrective_names = set(dme_corrective_components)
+            dme_combinations = get_dme_combinations(bake.src) if bake_flex_mode == 'DME' else {}
+            dme_delta_map = get_dme_delta_name_map(bake.src) if bake_flex_mode == 'DME' else {}
             dme_split_map = get_dme_split_delta_map(bake.src) if bake_flex_mode == 'DME' else {}
+            auto_splits = self.dme_auto_splits.get(bake.src.session_uid, set()) if (bake_flex_mode == 'DME' and bake.src and bake.balance_vg) else set()
+            auto_split_originals: list[str] = []
             if dme_split_map and not bake.balance_vg:
                 self._warning(get_id("exporter_warn_dme_split_no_balance", True).format(bake.name))
             for _idx in get_dme_split_delta_conflicts(bake.src) if bake_flex_mode == 'DME' else ():
@@ -1028,22 +1084,47 @@ class DmxWriter:
                 self._warning(get_id("exporter_warn_dme_split_on_controller", True).format(bake.name, _ov.shapekey))
 
             base_co = np.frombuffer(_read_floats(ob.data.vertices, "co", 3), dtype=np.float32).reshape(-1, 3)
-            base_nrm = np.frombuffer(_read_floats(ob.data.loops, "normal", 3), dtype=np.float32).reshape(-1, 3)
-            # An unchanged normal still fails the dot test below when shorter than 0.999,
-            # so those loops are always candidates.
-            short_nrm = np.flatnonzero(np.einsum('ij,ij->i', base_nrm, base_nrm) < 0.9981)
+            if hasattr(ob.data, "corner_normals"):
+                base_nrm = np.frombuffer(_read_floats(ob.data.corner_normals, "vector", 3), dtype=np.float32).reshape(-1, 3)
+            else:
+                base_nrm = np.frombuffer(_read_floats(ob.data.loops, "normal", 3), dtype=np.float32).reshape(-1, 3)
+            loop_verts = np.frombuffer(_read_ints(ob.data.loops, "vertex_index"), dtype=np.int32)
+            shape_nrm_cache: dict[str, np.ndarray] = {}
+
+            def _shape_normals(shape_mesh):
+                cached = shape_nrm_cache.get(shape_mesh.name)
+                if cached is None:
+                    if hasattr(shape_mesh, "corner_normals"):
+                        buf = _read_floats(shape_mesh.corner_normals, "vector", 3)
+                    else:
+                        buf = _read_floats(shape_mesh.loops, "normal", 3)
+                    cached = np.frombuffer(buf, dtype=np.float32).reshape(-1, 3)
+                    shape_nrm_cache[shape_mesh.name] = cached
+                return cached
+
+            preserve_basis_normals = bake.src.data.vs.bake_shapekey_as_basis_normals
 
             for shape_name, shape in bake.shapes.items():
+                raw_shape_name = shape_name
                 wrinkle_scale = 0
                 _extra_delta_names = []
                 _split_base = None
+                corrective_targets = None
 
                 if bake_flex_mode == 'DME':
-                    corrective = shape_name in dme_corrective_names
-                    if corrective:
+                    explicit_corr = dme_corrective_components.get(shape_name)
+                    comb_parts = dme_combinations.get(shape_name) if not explicit_corr else None
+                    if explicit_corr:
+                        corrective_targets = explicit_corr
                         num_correctives += 1
+                    elif comb_parts:
+                        corrective_targets = comb_parts
                     shape_name, _extra_delta_names, _split_base = resolve_dme_delta_names(
                         shape_name, dme_corrective_names, dme_delta_map, dme_split_map)
+                    if _split_base is None and raw_shape_name in auto_splits:
+                        _split_base = shape_name
+                        auto_split_originals.append(shape_name)
+                        shape_name = _split_base + "L"
                 else:
                     separator = self.corrective_separator
                     corrective = separator in shape_name and not (
@@ -1052,14 +1133,15 @@ class DmxWriter:
                     if corrective:
                         driver_targets = ordered_set.OrderedSet(flex.getCorrectiveShapeKeyDrivers(bake.src.data.shape_keys.key_blocks[shape_name]) or [])
                         name_targets = ordered_set.OrderedSet(shape_name.split(separator))
-                        corrective_targets = driver_targets or name_targets
-                        corrective_targets.source = shape_name
+                        corrective_targets = list(driver_targets or name_targets)
+                        target_set = ordered_set.OrderedSet(corrective_targets)
+                        target_set.source = shape_name
 
-                        if corrective_targets in corrective_shapes_seen:
-                            prev = next(x for x in corrective_shapes_seen if x == corrective_targets)
-                            self._warning(get_id("exporter_warn_correctiveshape_duplicate", True).format(shape_name, "+".join(corrective_targets), prev.source))
+                        if target_set in corrective_shapes_seen:
+                            prev = next(x for x in corrective_shapes_seen if x == target_set)
+                            self._warning(get_id("exporter_warn_correctiveshape_duplicate", True).format(shape_name, "+".join(target_set), prev.source))
                             continue
-                        corrective_shapes_seen.append(corrective_targets)
+                        corrective_shapes_seen.append(target_set)
 
                         if driver_targets and driver_targets != name_targets:
                             generated = separator.join(driver_targets)
@@ -1080,75 +1162,66 @@ class DmxWriter:
                             except ValueError:
                                 self._warning(get_id("exporter_err_flexctrl_missing", True).format(shape_name))
 
+                corrective = bool(corrective_targets)
                 shape_names.append(shape_name)
                 DmeVertexDeltaData = dm.add_element(shape_name, "DmeVertexDeltaData", id=ob.name + shape_name)
                 delta_states.append(DmeVertexDeltaData)
                 vtxFmt = DmeVertexDeltaData["vertexFormat"] = datamodel.make_array([keywords["pos"], keywords["norm"]], str)
 
-                shape_pos, shape_posIdx = [], []
+                # Vectorized position delta check matching mathutils float64 length.
+                s_co = np.frombuffer(_read_floats(shape.vertices, "co", 3), dtype=np.float32).reshape(-1, 3)
+                d_co = s_co - base_co
+                d64 = d_co.astype(np.float64)
+                dl = np.sqrt((d64[:, 2] * d64[:, 2] + d64[:, 1] * d64[:, 1]) + d64[:, 0] * d64[:, 0])
+                moved = np.flatnonzero(dl > 1e-5)
+                shape_pos = d_co[moved].tolist()
+                shape_posIdx = moved.tolist()
+
                 shape_norms, shape_normIdx = [], []
                 wrinkle, wrinkleIdx = [], []
-                cache_deltas = wrinkle_scale
-                delta_lengths = [None] * num_verts if cache_deltas else None
-                max_delta = 0
+                max_delta = 0.0
 
-                # Only elements that differ at all can pass the checks below, so the
-                # per-element mathutils code runs on those alone.
-                fast = not corrective and not wrinkle_scale
-                if fast:
-                    v_cand, l_cand = self._shape_candidates(shape, base_co, base_nrm, short_nrm,
-                                                            bake.src.data.vs.bake_shapekey_as_basis_normals)
-                    verts_iter = (ob.data.vertices[i] for i in v_cand)
-                    loops_iter = (ob.data.loops[i] for i in l_cand)
-                else:
-                    verts_iter, loops_iter = ob.data.vertices, ob.data.loops
-
-                for ob_vert in verts_iter:
-                    sv = shape.vertices[ob_vert.index]
-                    if ob_vert.co != sv.co:
-                        delta = sv.co - ob_vert.co
-                        dl = delta.length
-                        if abs(dl) > 1e-5:
-                            if cache_deltas:
-                                delta_lengths[ob_vert.index] = dl  # pyright: ignore
-                            shape_pos.append(datamodel.Vector3(delta))
-                            shape_posIdx.append(ob_vert.index)
-
-                # Positions store the corrective delta; normals need the combined shape.
-                if corrective:
-                    corrective_target_shapes = []
+                corrective_target_shapes = []
+                if corrective and corrective_targets:
                     for ct_name in corrective_targets:
                         ct = bake.shapes.get(ct_name)
                         if ct:
                             corrective_target_shapes.append(ct)
-                            for sv in shape.vertices:
-                                sv.co -= ob.data.vertices[sv.index].co - ct.vertices[sv.index].co
                         else:
                             self._warning(get_id("exporter_err_missing_corrective_target", format_string=True).format(shape_name, ct_name))
 
-                preserve_basis_normals = bake.src.data.vs.bake_shapekey_as_basis_normals
-                for ob_loop in loops_iter:
-                    sl = shape.loops[ob_loop.index]
-                    norm = ob_loop.normal if preserve_basis_normals else sl.normal
-                    if corrective:
-                        base = ob_loop.normal.copy()
+                if not preserve_basis_normals:
+                    s_nrm = _shape_normals(shape)
+                    if corrective and corrective_target_shapes:
+                        base_n = base_nrm.copy()
                         for ct in corrective_target_shapes:
-                            base += ct.loops[sl.index].normal - ob_loop.normal
+                            base_n += _shape_normals(ct) - base_nrm
                     else:
-                        base = ob_loop.normal
-                    if norm.dot(base.normalized()) < 1 - 1e-3:
-                        shape_norms.append(datamodel.Vector3(norm - base))
-                        shape_normIdx.append(sl.index)
-                    if wrinkle_scale and delta_lengths and delta_lengths[ob_loop.vertex_index]:
-                        dl = delta_lengths[ob_loop.vertex_index]
-                        max_delta = max(max_delta, dl)
-                        wrinkle.append(dl)
-                        wrinkleIdx.append(texcoIndices[ob_loop.index])
+                        base_n = base_nrm
+                    b64 = base_n.astype(np.float64)
+                    b_len = np.sqrt((b64[:, 2] * b64[:, 2] + b64[:, 1] * b64[:, 1]) + b64[:, 0] * b64[:, 0])
+                    inv_len = np.zeros_like(b_len)
+                    nz = b_len > 1e-35
+                    inv_len[nz] = 1.0 / b_len[nz]
+                    u64 = b64 * inv_len[:, None]
+                    s64 = s_nrm.astype(np.float64)
+                    dot = (s64[:, 2] * u64[:, 2] + s64[:, 1] * u64[:, 1]) + s64[:, 0] * u64[:, 0]
+                    turned = np.flatnonzero(dot < 1.0 - 1e-3)
+                    shape_norms = (s_nrm[turned] - base_n[turned]).tolist()
+                    shape_normIdx = turned.tolist()
 
-                if wrinkle_scale and max_delta:
-                    mod = wrinkle_scale / max_delta
-                    if mod != 1:
-                        wrinkle = [w * mod for w in wrinkle]
+                if wrinkle_scale and len(moved):
+                    loop_dl = dl[loop_verts]
+                    wrinkle_loops = np.flatnonzero(loop_dl > 1e-5)
+                    if len(wrinkle_loops):
+                        w_vals = loop_dl[wrinkle_loops]
+                        max_delta = float(w_vals.max())
+                        if max_delta:
+                            mod = wrinkle_scale / max_delta
+                            if mod != 1:
+                                w_vals = w_vals * mod
+                        wrinkle = w_vals.tolist()
+                        wrinkleIdx = [texcoIndices[i] for i in wrinkle_loops.tolist()]
 
                 if _split_base is not None:
                     def _scaled(vecs, idxs, vert_of, left):
@@ -1158,17 +1231,17 @@ class DmxWriter:
                             w = (1.0 - b) if left else b
                             if w <= 1e-6:
                                 continue
-                            out_v.append(datamodel.Vector3([vec[0] * w, vec[1] * w, vec[2] * w]))
+                            out_v.append((vec[0] * w, vec[1] * w, vec[2] * w))
                             out_i.append(idx)
                         return out_v, out_i
 
                     def _emit_split(elem, left):
                         lp, lpi = _scaled(shape_pos, shape_posIdx, lambda i: i, left)
-                        ln, lni = _scaled(shape_norms, shape_normIdx, lambda i: ob.data.loops[i].vertex_index, left)
-                        elem[keywords["pos"]] = datamodel.make_array(lp, datamodel.Vector3)
-                        elem[keywords["pos"] + "Indices"] = datamodel.make_array(lpi, int)
-                        elem[keywords["norm"]] = datamodel.make_array(ln, datamodel.Vector3)
-                        elem[keywords["norm"] + "Indices"] = datamodel.make_array(lni, int)
+                        ln, lni = _scaled(shape_norms, shape_normIdx, lambda i: int(loop_verts[i]), left)
+                        elem[keywords["pos"]] = self._array(lp, datamodel.Vector3)
+                        elem[keywords["pos"] + "Indices"] = self._array(lpi, int)
+                        elem[keywords["norm"]] = self._array(ln, datamodel.Vector3)
+                        elem[keywords["norm"] + "Indices"] = self._array(lni, int)
 
                     _emit_split(DmeVertexDeltaData, left=True)
 
@@ -1179,26 +1252,26 @@ class DmxWriter:
                     _rvdd["vertexFormat"] = datamodel.make_array([keywords["pos"], keywords["norm"]], str)
                     _emit_split(_rvdd, left=False)
                 else:
-                    DmeVertexDeltaData[keywords["pos"]] = datamodel.make_array(shape_pos, datamodel.Vector3)
-                    DmeVertexDeltaData[keywords["pos"] + "Indices"] = datamodel.make_array(shape_posIdx, int)
-                    DmeVertexDeltaData[keywords["norm"]] = datamodel.make_array(shape_norms, datamodel.Vector3)
-                    DmeVertexDeltaData[keywords["norm"] + "Indices"] = datamodel.make_array(shape_normIdx, int)
+                    DmeVertexDeltaData[keywords["pos"]] = self._array(shape_pos, datamodel.Vector3)
+                    DmeVertexDeltaData[keywords["pos"] + "Indices"] = self._array(shape_posIdx, int)
+                    DmeVertexDeltaData[keywords["norm"]] = self._array(shape_norms, datamodel.Vector3)
+                    DmeVertexDeltaData[keywords["norm"] + "Indices"] = self._array(shape_normIdx, int)
 
                 if wrinkle_scale:
                     vtxFmt.append(keywords["wrinkle"])
                     num_wrinkles += 1
-                    DmeVertexDeltaData[keywords["wrinkle"]] = datamodel.make_array(wrinkle, float)
-                    DmeVertexDeltaData[keywords["wrinkle"] + "Indices"] = datamodel.make_array(wrinkleIdx, int)
+                    DmeVertexDeltaData[keywords["wrinkle"]] = self._array(wrinkle, float)
+                    DmeVertexDeltaData[keywords["wrinkle"] + "Indices"] = self._array(wrinkleIdx, int)
 
                 for _ename in _extra_delta_names:
                     shape_names.append(_ename)
                     _evdd = dm.add_element(_ename, "DmeVertexDeltaData", id=ob.name + _ename)
                     delta_states.append(_evdd)
                     _evdd["vertexFormat"] = datamodel.make_array([keywords["pos"], keywords["norm"]], str)
-                    _evdd[keywords["pos"]] = datamodel.make_array(shape_pos[:], datamodel.Vector3)
-                    _evdd[keywords["pos"] + "Indices"] = datamodel.make_array(shape_posIdx[:], int)
-                    _evdd[keywords["norm"]] = datamodel.make_array(shape_norms[:], datamodel.Vector3)
-                    _evdd[keywords["norm"] + "Indices"] = datamodel.make_array(shape_normIdx[:], int)
+                    _evdd[keywords["pos"]] = self._array(shape_pos, datamodel.Vector3)
+                    _evdd[keywords["pos"] + "Indices"] = self._array(shape_posIdx, int)
+                    _evdd[keywords["norm"]] = self._array(shape_norms, datamodel.Vector3)
+                    _evdd[keywords["norm"] + "Indices"] = self._array(shape_normIdx, int)
 
                 bpy.context.window_manager.progress_update(len(shape_names) / num_shapes)
                 if two_percent and len(shape_names) % two_percent == 0:
@@ -1217,25 +1290,27 @@ class DmxWriter:
 
         if delta_states:
             DmeMesh["deltaStates"] = datamodel.make_array(delta_states, datamodel.Element)
-            DmeMesh["deltaStateWeights"] = DmeMesh["deltaStateWeightsLagged"] = datamodel.make_array(
-                [datamodel.Vector2([0.0, 0.0])] * len(delta_states), datamodel.Vector2
+            DmeMesh["deltaStateWeights"] = DmeMesh["deltaStateWeightsLagged"] = self._array(
+                [(0.0, 0.0)] * len(delta_states), datamodel.Vector2
             )
-            if not combination_operator:
-                raise RuntimeError("Internal error: shapes exist but no DmeCombinationOperator was created.")
-            targets = combination_operator["targets"]
-            # Each rule set binds once, and multiple sets can drive the same mesh.
-            added = False
-            for elem in targets:
-                if elem.type != "DmeFlexRules":
-                    continue
-                target = elem.get("target")
-                if target is not None and not target._is_placeholder:
-                    continue
-                if any(d.name in shape_names for d in elem["deltaStates"]):
-                    elem["target"] = DmeMesh
-                    added = True
-            if not added:
-                targets.append(DmeMesh)
+            if self.flex_controller_mode == "ADVANCED":
+                if not combination_operator:
+                    raise RuntimeError("Internal error: shapes exist but no DmeCombinationOperator was created.")
+                targets = combination_operator["targets"]
+                added = False
+                for elem in targets:
+                    if elem.type != "DmeFlexRules":
+                        continue
+                    target = elem.get("target")
+                    if target is not None and not target._is_placeholder:
+                        continue
+                    if any(d.name in shape_names for d in elem["deltaStates"]):
+                        elem["target"] = DmeMesh
+                        added = True
+                if not added:
+                    targets.append(DmeMesh)
+            else:
+                self._flex_mesh_entries.append((bake.src, DmeMesh, shape_names, auto_split_originals if bake.shapes else []))
 
     # -- vertex animations (VCA) --------------------------------------------
     def _write_vca_bones(self):
@@ -1350,14 +1425,15 @@ class DmxWriter:
         clips = []
         try:
             arm_data.pose_position = "POSE"
-            for name, action, slot in self.anim_jobs:
-                ad.action = action
-                if slot is not None:
-                    ad.action_slot = slot
-                print(f"- Embedding animation \"{name}\"")
-                self._prepare_anim_pose(name)
-                # Element ids must stay unique with several clips in one datamodel.
-                clips.append(self._write_clip(name, name + ":", ad, bench))
+            with unused_meshes_hidden(bpy.context, (self.armature, self.armature_src)):
+                for name, action, slot in self.anim_jobs:
+                    ad.action = action
+                    if slot is not None:
+                        ad.action_slot = slot
+                    print(f"- Embedding animation \"{name}\"")
+                    self._prepare_anim_pose(name)
+                    # Element ids must stay unique with several clips in one datamodel.
+                    clips.append(self._write_clip(name, name + ":", ad, bench, meshes_hidden=True))
         finally:
             ad.action = saved_action
             if saved_action is not None and saved_slot is not None:
@@ -1369,28 +1445,37 @@ class DmxWriter:
         if clips:
             self._write_animation_list(clips)
 
-    def _write_clip(self, name, id_prefix, ad, bench):
+    def _write_clip(self, name, id_prefix, ad, bench, *, meshes_hidden=False):
         dm = self.dm
         # first_frame offsets sampling so actions that don't start on frame 0 export their real
         # motion; the DmeChannelsClip timeline stays 0-based. See animationFrameRange.
         first_frame, anim_len = animationFrameRange(ad) if ad else (0, 0)
         fps = bpy.context.scene.render.fps * bpy.context.scene.render.fps_base
+        typed_time = (State.use_kv2 or State.datamodelEncoding >= 3) and dm.format_ver > 11
+        time_type = datamodel.Time if typed_time else int
+
+        def dmx_time(value):
+            return datamodel.Time(value) if typed_time else int(round(value * 10000))
 
         DmeChannelsClip = dm.add_element(name, "DmeChannelsClip", id=name + "clip")
 
         DmeTimeFrame = dm.add_element("timeframe", "DmeTimeFrame", id=name + "time")
         duration = anim_len / fps
-        if dm.format_ver >= 11:
-            DmeTimeFrame["duration"] = datamodel.Time(duration)
-        else:
-            DmeTimeFrame["durationTime"] = int(duration * 10000)
+        DmeTimeFrame["start"] = dmx_time(0)
+        DmeTimeFrame["duration" if typed_time else "durationTime"] = dmx_time(duration)
+        if typed_time and duration == 0:
+            DmeTimeFrame["durationTime"] = 0
         DmeTimeFrame["scale"] = 1.0
         DmeChannelsClip["timeFrame"] = DmeTimeFrame
         # Model 22 and newer support a float frameRate.
         DmeChannelsClip["frameRate"] = fps if self.source2 else int(fps)
 
+        num_frames = int(anim_len + 1)
+        times_arr = self._array([dmx_time(frame / fps) for frame in range(num_frames)], time_type)
+
         channels = DmeChannelsClip["channels"] = datamodel.make_array([], datamodel.Element)
         bone_channels = {}
+        bone_values: dict[str, list[list]] = {}
 
         channel_template = [
             ("_p", "position", "Vector3", datamodel.Vector3),
@@ -1402,6 +1487,7 @@ class DmxWriter:
         def makeChannel(bone):
             export_name = self.exportable_boneNames[bone.name]
             bone_channels[bone.name] = []
+            bone_values[bone.name] = [[] for _ in channel_template]
             for suffix, attr, type_name, dm_type in channel_template:
                 ch_name = export_name + suffix
                 ch_id = id_prefix + ch_name
@@ -1416,53 +1502,75 @@ class DmxWriter:
                 layer = dm.add_element(type_name + " log", f"Dme{type_name}LogLayer", ch_id + "loglayer")
                 cur["log"] = dm.add_element(type_name + " log", f"Dme{type_name}Log", ch_id + "log")
                 cur["log"]["layers"] = datamodel.make_array([layer], datamodel.Element)
-                layer["times"] = datamodel.make_array([], datamodel.Time if dm.format_ver > 11 else int)
-                layer["values"] = datamodel.make_array([], dm_type)
-                if bone:
-                    bone_channels[bone.name].append(layer)
+                layer["times"] = times_arr
+                bone_channels[bone.name].append((layer, dm_type))
                 channels.append(cur)
 
         for bone in self.exportable_bones:
             makeChannel(bone)
 
-        num_frames = int(anim_len + 1)
+        static_offsets = None
+        if not self.armature.data.animation_data:
+            static_offsets = {pb.name: get_bone_offset_matrix(pb) for pb in self.exportable_bones}
+        exportable_set = set(self.exportable_bones)
+        parent_map = {}
+        for pb in self.exportable_bones:
+            cur_p = pb.parent
+            while cur_p and cur_p not in exportable_set:
+                cur_p = cur_p.parent
+            parent_map[pb.name] = cur_p.name if cur_p else None
+
         bench.report("Animation setup")
         two_percent = num_frames / 50
         print("Frames: ", debug_only=True, newline=False)
 
-        for frame in range(num_frames):
-            bpy.context.window_manager.progress_update(frame / num_frames)
-            bpy.context.scene.frame_set(first_frame + frame)
-            keyframe_time = datamodel.Time(frame / fps) if dm.format_ver > 11 else int(frame / fps * 10000)
-            evaluated = self._evaluated_pose_bones()
+        cm = contextlib.nullcontext() if meshes_hidden else unused_meshes_hidden(bpy.context, (self.armature, self.armature_src))
+        with cm:
+            for frame in range(num_frames):
+                bpy.context.window_manager.progress_update(frame / num_frames)
+                bpy.context.scene.frame_set(first_frame + frame)
+                evaluated = self._evaluated_pose_bones()
+                eval_by_name = {pb.name: pb for pb in evaluated}
+                world: dict[str, Matrix] = {}
 
-            for bone in evaluated:
-                channel = bone_channels[bone.name]
-                cur_p = bone.parent
-                while cur_p and cur_p not in evaluated:
-                    cur_p = cur_p.parent
-                scale_divisor = None
-                if cur_p:
-                    relMat = get_bone_matrix(cur_p).inverted() @ bone.matrix
-                else:
-                    relMat = self.armature.matrix_world @ bone.matrix
-                    scale_divisor = self.armature_scale
-                relMat = get_bone_matrix(relMat, bone)
+                def _world_of(bname: str) -> Matrix:
+                    cached = world.get(bname)
+                    if cached is not None:
+                        return cached
+                    pb = eval_by_name[bname]
+                    offset = static_offsets[bname] if static_offsets is not None else get_bone_offset_matrix(pb)
+                    mat = pb.matrix @ offset
+                    world[bname] = mat
+                    return mat
 
-                pos = relMat.to_translation()
-                if bone.parent:
-                    self._scale_translation(pos, self.armature_scale)
+                for bone in evaluated:
+                    vals = bone_values[bone.name]
+                    local = _world_of(bone.name)
+                    parent_name = parent_map[bone.name]
+                    scale_divisor = None
+                    if parent_name:
+                        relMat = _world_of(parent_name).inverted() @ local
+                    else:
+                        relMat = self.armature.matrix_world @ local
+                        scale_divisor = self.armature_scale
 
-                channel[0]["times"].append(keyframe_time)
-                channel[0]["values"].append(datamodel.Vector3(pos))
-                channel[1]["times"].append(keyframe_time)
-                channel[1]["values"].append(getDatamodelQuat(relMat.to_quaternion()))
-                if self.export_bone_scale:
-                    channel[2]["times"].append(keyframe_time)
-                    channel[2]["values"].append(getDatamodelScale(relMat, scale_divisor))
+                    pos = relMat.to_translation()
+                    if bone.parent:
+                        self._scale_translation(pos, self.armature_scale)
 
-            if two_percent and frame % two_percent:
-                print(".", debug_only=True, newline=False)
+                    vals[0].append(tuple(pos))
+                    q = relMat.to_quaternion()
+                    vals[1].append((q.x, q.y, q.z, q.w))
+                    if self.export_bone_scale:
+                        vals[2].append(getDatamodelScale(relMat, scale_divisor))
+
+                if two_percent and frame % two_percent:
+                    print(".", debug_only=True, newline=False)
+
+        for bname, layers in bone_channels.items():
+            vals = bone_values[bname]
+            for idx, (layer, dm_type) in enumerate(layers):
+                layer["values"] = self._array(vals[idx], dm_type)
 
         print(debug_only=True)
         return DmeChannelsClip

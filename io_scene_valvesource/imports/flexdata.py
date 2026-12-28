@@ -272,13 +272,21 @@ def populate_dme_flex_from_dmx(ob: bpy.types.Object, combo_op) -> None:
     # per mesh) hold the same controllers/rules repeated once per mesh. Deduplicate
     # so each controller/rule is imported a single time.
     seen_controllers: set[str] = set()
+    stereo_sides = {
+        side + ctrl.name
+        for ctrl in combo_op.get("controls", [])
+        if ctrl.get("stereo", False)
+        for side in ("left_", "right_")
+    }
     for ctrl in combo_op.get("controls", []):
         if ctrl.name in seen_controllers:
+            continue
+        raw = ctrl.get("rawControlNames", [])
+        if ctrl.name in stereo_sides and not raw:
             continue
         seen_controllers.add(ctrl.name)
         item = ob.vs.dme_flexcontrollers.add()
         item.controller_name = ctrl.name
-        raw = ctrl.get("rawControlNames", [])
         item.shapekey = raw[0] if raw else ''
         item.stereo = bool(ctrl.get("stereo", False)) or len(raw) >= 2
         item.eyelid = bool(ctrl.get("eyelid", False))

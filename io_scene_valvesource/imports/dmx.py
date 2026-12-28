@@ -474,10 +474,13 @@ def read_anim(parsed: ParsedDmx) -> ImportedAnim | None:
         duration = datamodel.Time.from_int(duration)
     if type(offset) == int:
         offset = datamodel.Time.from_int(offset)
+    start = timeFrame.get("start", timeFrame.get("startTime", 0))
+    if type(start) == int:
+        start = datamodel.Time.from_int(start)
 
     out = ImportedAnim(
         frame_rate=animation.get("frameRate", 30),
-        start=timeFrame.get("start", 0),
+        start=start,
         duration=duration,
     )
 

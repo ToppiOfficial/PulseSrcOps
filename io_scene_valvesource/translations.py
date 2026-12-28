@@ -481,6 +481,15 @@ _data = {
         'en': "{0} verts on \"{1}\" have over {2} weight links. Source does not support this!",
         'ja': "「{1}」の{0}頂点が{2}個を超えるウェイトリンクを持っています",
     },
+    'exporter_warn_unweighted_implicit': {
+        'en': "{0} verts on \"{1}\" have no weights matching a bone in the skeleton. They will be attached to an implicit motionless bone.",
+    },
+    'exporter_warn_unweighted_root': {
+        'en': "{0} verts on \"{1}\" have no weights matching a bone in the skeleton. They will be attached to the first bone.",
+    },
+    'exporter_warn_flex_rules_ignored': {
+        'en': "DMX model {0} does not read DmeFlexRules; flex rules on \"{1}\" may be ignored by the compiler.",
+    },
     'exporterr_goldsrc_multiweights': {
         'en': "{0} verts on \"{1}\" have multiple weight links. GoldSrc does not support this!",
         'ja': "「{1}」の{0}頂点に複数のウェイトリンクがあります。GoldSrcはサポートしていません",

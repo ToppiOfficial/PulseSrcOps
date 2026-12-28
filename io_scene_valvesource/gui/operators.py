@@ -2746,7 +2746,14 @@ class SMD_OT_MaterialPathRemove(Operator):
         # Materials index into this collection, so shift every assignment that sits past
         # the removed entry. Anything pointing at the entry itself falls back to 0.
         for mat in bpy.data.materials:
-            assigned = int(mat.vs.material_path_index)
+            raw = mat.vs.get("material_path_index", 0)
+            if isinstance(raw, int):
+                assigned = raw
+            else:
+                try:
+                    assigned = int(mat.vs.material_path_index)
+                except ValueError:
+                    assigned = 0
             if assigned > idx:
                 mat.vs.material_path_index = str(assigned - 1)
             elif assigned == idx:

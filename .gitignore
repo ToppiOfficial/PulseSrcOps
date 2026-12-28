@@ -142,8 +142,6 @@ __marimo__/
 
 .vs
 .claude
-CLAUDE.md
-todo/
-.todo/
-.plan/
-SOURCE2_DMX_MODEL_REFERENCE.md
+/docs/
+/AGENTS.md
+/CLAUDE.md

@@ -199,28 +199,52 @@ class SmdWriter:
         else:
             self.r.applyUnkeyframedSourcePose()
 
-        for i in range(anim_len):
-            bpy.context.window_manager.progress_update(i / anim_len)
-            f.write(f"time {i}\n")
-            if self.armature.data.vs.implicit_zero_bone:
-                f.write("0  0 0 0  0 0 0\n")
-            if is_anim:
-                bpy.context.scene.frame_set(first_frame + i)
+        # Precompute parent links and export offsets once when armature data is not animated.
+        static_offsets = None
+        if not self.armature.data.animation_data:
+            static_offsets = {pb.name: get_bone_offset_matrix(pb) for pb in self.exportable_bones}
+        exportable_set = set(self.exportable_bones)
+        parent_map = {}
+        for pb in self.exportable_bones:
+            parent = pb.parent
+            while parent and parent not in exportable_set:
+                parent = parent.parent
+            parent_map[pb.name] = parent.name if parent else None
 
-            evaluated = self._evaluated_pose_bones()
-            for pb in evaluated:
-                parent = pb.parent
-                while parent and parent not in evaluated:
-                    parent = parent.parent
+        cm = unused_meshes_hidden(bpy.context, (self.armature, self.armature_src)) if is_anim else contextlib.nullcontext()
+        with cm:
+            for i in range(anim_len):
+                bpy.context.window_manager.progress_update(i / anim_len)
+                f.write(f"time {i}\n")
+                if self.armature.data.vs.implicit_zero_bone:
+                    f.write("0  0 0 0  0 0 0\n")
+                if is_anim:
+                    bpy.context.scene.frame_set(first_frame + i)
 
-                mat = get_bone_matrix(pb, rest_space=not is_anim)
-                if parent:
-                    pmat = get_bone_matrix(parent, rest_space=not is_anim)
-                    mat = pmat.inverted() @ mat
-                else:
-                    mat = self.armature.matrix_world @ mat
+                evaluated = self._evaluated_pose_bones()
+                eval_by_name = {pb.name: pb for pb in evaluated}
+                world: dict[str, Matrix] = {}
 
-                f.write(f"{self.bone_ids[pb.name]}  {getSmdVec(mat.to_translation())}  {getSmdVec(mat.to_euler())}\n")
+                def _world_of(name: str) -> Matrix:
+                    cached = world.get(name)
+                    if cached is not None:
+                        return cached
+                    pb = eval_by_name[name]
+                    base = pb.matrix if is_anim else pb.bone.matrix_local
+                    offset = static_offsets[name] if static_offsets is not None else get_bone_offset_matrix(pb)
+                    mat = base @ offset
+                    world[name] = mat
+                    return mat
+
+                for pb in evaluated:
+                    local = _world_of(pb.name)
+                    parent_name = parent_map[pb.name]
+                    if parent_name:
+                        mat = _world_of(parent_name).inverted() @ local
+                    else:
+                        mat = self.armature.matrix_world @ local
+
+                    f.write(f"{self.bone_ids[pb.name]}  {getSmdVec(mat.to_translation())}  {getSmdVec(mat.to_euler())}\n")
 
         f.write("end\n")
         bpy.ops.object.mode_set(mode="OBJECT")
@@ -492,6 +516,7 @@ class SmdWriter:
         amod_vg_index = amod_vg.index if amod_vg else None
         verts = ob.data.vertices
 
+        unweighted_verts = 0
         for vi, v_groups in enumerate(_vertex_group_weights(ob.data)):
             weights = []
             total_weight = 0
@@ -524,5 +549,12 @@ class SmdWriter:
                 for link in weights:
                     link[1] *= amod_vg_weight
 
+            if not any(link[1] > 0 for link in weights):
+                unweighted_verts += 1
+
             out.append(weights)
+
+        if unweighted_verts:
+            motionless = amod_ob.data.vs.implicit_zero_bone
+            self._warning(get_id("exporter_warn_unweighted_implicit" if motionless else "exporter_warn_unweighted_root", True).format(unweighted_verts, bake_result.src.name))
         return out

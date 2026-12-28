@@ -12,7 +12,10 @@ _material_path_items_cache = []
 
 def material_path_items(self, context):
     global _material_path_items_cache
-    paths = context.scene.vs.material_paths if context and context.scene else []
+    scene = context.scene if (context and getattr(context, "scene", None)) else getattr(bpy.context, "scene", None)
+    if scene is None:
+        scene = next((s for s in bpy.data.scenes if len(s.vs.material_paths)), None)
+    paths = scene.vs.material_paths if scene else []
     items = [(str(i), item.path if item.path else get_id("dmx_mat_path_none"), "", i)
              for i, item in enumerate(paths)]
     _material_path_items_cache = items or [('0', get_id("dmx_mat_path_none"), "", 0)]

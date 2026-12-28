@@ -318,10 +318,14 @@ def get_material_path(scene, matdata = None) -> str:
         return ""
     index = 0
     if matdata:
-        try:
-            index = int(matdata.vs.material_path_index)
-        except ValueError:
-            index = 0
+        raw = matdata.vs.get("material_path_index", 0)
+        if isinstance(raw, int):
+            index = raw
+        else:
+            try:
+                index = int(matdata.vs.material_path_index)
+            except ValueError:
+                index = 0
     if not 0 <= index < len(paths):
         index = 0
     return paths[index].path
@@ -1612,18 +1616,60 @@ def sanitize_string_for_delta(name: str) -> str:
     return ''.join(c for c in name if c.isalnum())
 
 
-def get_dme_corrective_delta_names(ob) -> set:
-    """Return the set of corrective delta names derived from an object's DME CORRECTIVE rules.
-    Components (e.g. 'brow+anger+mouth') are joined with the corrective separator to produce
-    the delta name the engine expects (e.g. 'brow_anger_mouth').
-    """
+def get_dme_corrective_components(ob) -> dict[str, list[str]]:
+    """Map each explicit CORRECTIVE delta name to its raw component shape key list."""
     sep = getCorrectiveShapeSeparator()
-    result = set()
+    result = {}
     for rule in ob.vs.dme_flex_rules:
         if rule.rule_type == 'CORRECTIVE' and rule.components.strip():
             components = [c.strip() for c in rule.components.split('+') if c.strip()]
             if components:
-                result.add(sep.join(components))
+                result[sep.join(components)] = components
+    return result
+
+
+def get_dme_corrective_delta_names(ob) -> set:
+    """Return the set of corrective delta names derived from an object's DME CORRECTIVE rules."""
+    return set(get_dme_corrective_components(ob))
+
+
+def get_dme_combinations(ob) -> dict[str, list[str]]:
+    """Map combination shape keys (parts joined by the corrective separator) to component keys.
+    Keys with their own input, rule, split, corrective, or '+' alias are excluded."""
+    sk = ob.data.shape_keys if ob.data and hasattr(ob.data, 'shape_keys') else None
+    if not sk:
+        return {}
+    sep = getCorrectiveShapeSeparator()
+    shape_names = {kb.name for kb in sk.key_blocks[1:]}
+    if not shape_names:
+        return {}
+    vs = ob.vs
+    names = {name: name for name in shape_names}
+    separate = {name for name in shape_names if '+' in name}
+    if hasattr(vs, "dme_delta_overrides"):
+        for ov in vs.dme_delta_overrides:
+            if ov.shapekey in names:
+                names[ov.shapekey] = ov.delta_name.strip() or ov.shapekey
+                if getattr(ov, "split_lr", False):
+                    separate.add(ov.shapekey)
+    ruled = set()
+    if hasattr(vs, "dme_flex_rules"):
+        for rule in vs.dme_flex_rules:
+            if rule.rule_type == 'CORRECTIVE':
+                comps = [c.strip() for c in rule.components.split('+') if c.strip()]
+                if comps:
+                    separate.add(sep.join(comps))
+            elif rule.name:
+                ruled.add(sanitize_string_for_delta(rule.name).casefold())
+    controlled = get_dme_controller_shapekeys(ob)
+    result = {}
+    for key, eff_name in names.items():
+        parts = eff_name.split(sep)
+        if (len(parts) > 1 and len(set(parts)) == len(parts) and shape_names.issuperset(parts)
+                and key not in parts and key not in separate and key not in controlled
+                and separate.isdisjoint(parts)
+                and ruled.isdisjoint(sanitize_string_for_delta(v).casefold() for v in (key, eff_name))):
+            result[key] = parts
     return result
 
 
@@ -1655,6 +1701,10 @@ def get_dme_delta_name_map(ob) -> dict:
         for ov in vs.dme_delta_overrides:
             if ov.shapekey and ov.delta_name and ov.delta_name.strip():
                 result[ov.shapekey] = sanitize_string_for_delta(ov.delta_name.strip())
+    sep = getCorrectiveShapeSeparator()
+    for key, parts in get_dme_combinations(ob).items():
+        if key not in result:
+            result[key] = sep.join(result.get(p, sanitize_string_for_delta(p)) for p in parts)
     return result
 
 
@@ -1924,6 +1974,20 @@ def validate_dme_flex_for_export(ob) -> list:
     localvar_names = {r.name for r in vs.dme_flex_rules if r.rule_type == 'LOCALVAR' and r.name}
     stereo_delta_names = _build_stereo_delta_names(vs)
     renamed_delta_names = get_dme_renamed_delta_names(ob)
+    stereo_keys = {fc.shapekey for fc in vs.dme_flexcontrollers if fc.stereo and fc.shapekey}
+    if stereo_keys:
+        delta_map = get_dme_delta_name_map(ob)
+        sep = getCorrectiveShapeSeparator()
+        for comb_key, parts in get_dme_combinations(ob).items():
+            if not stereo_keys.isdisjoint(parts):
+                comb_delta = delta_map.get(comb_key, sanitize_string_for_delta(comb_key))
+                stereo_delta_names |= {f"{comb_delta}L", f"{comb_delta}R"}
+        for corr_name, comps in get_dme_corrective_components(ob).items():
+            if not stereo_keys.isdisjoint(comps):
+                corr_delta = sep.join(delta_map.get(c, sanitize_string_for_delta(c)) for c in comps)
+                stereo_delta_names |= {f"{corr_delta}L", f"{corr_delta}R"}
+                if corr_name != corr_delta:
+                    stereo_delta_names |= {f"{corr_name}L", f"{corr_name}R"}
 
     # Engine matches names case-insensitively.
     ctrl_lc = {n.lower() for n in ctrl_names}
@@ -2082,6 +2146,28 @@ def bone_exportname_cache_scope():
     finally:
         end_bone_exportname_cache()
 
+def get_bone_offset_matrix(bone: bpy.types.PoseBone) -> mathutils.Matrix:
+    """Return the bone-space export location and rotation offset matrix."""
+    b_props = bone.bone.vs
+
+    rot_x = 0.0 if b_props.ignore_rotation_offset else b_props.export_rotation_offset_x
+    rot_y = 0.0 if b_props.ignore_rotation_offset else b_props.export_rotation_offset_y
+    rot_z = 0.0 if b_props.ignore_rotation_offset else b_props.export_rotation_offset_z
+
+    rot_offset_matrix = (
+        mathutils.Matrix.Rotation(rot_z, 4, 'Z') @ # type: ignore
+        mathutils.Matrix.Rotation(rot_y, 4, 'Y') @ # type: ignore
+        mathutils.Matrix.Rotation(rot_x, 4, 'X')  # type: ignore
+    )
+
+    loc_x = 0.0 if b_props.ignore_location_offset else b_props.export_location_offset_x
+    loc_y = 0.0 if b_props.ignore_location_offset else b_props.export_location_offset_y
+    loc_z = 0.0 if b_props.ignore_location_offset else b_props.export_location_offset_z
+
+    loc_offset_matrix = mathutils.Matrix.Translation((loc_x, loc_y, loc_z))
+    return loc_offset_matrix @ rot_offset_matrix
+
+
 def get_bone_matrix(data: bpy.types.PoseBone | mathutils.Matrix, bone: bpy.types.PoseBone | None = None,
                     rest_space : bool = False) -> mathutils.Matrix:
     """
@@ -2095,7 +2181,6 @@ def get_bone_matrix(data: bpy.types.PoseBone | mathutils.Matrix, bone: bpy.types
     Returns:
         Matrix: The final transform matrix with translation and rotation offsets applied.
     """
-    # Resolve matrix and bone
     if isinstance(data, bpy.types.PoseBone):
         matrix = data.matrix if not rest_space else data.bone.matrix_local
         bone = data
@@ -2105,31 +2190,51 @@ def get_bone_matrix(data: bpy.types.PoseBone | mathutils.Matrix, bone: bpy.types
     if bone is None:
         return matrix
 
-    b_props = bone.bone.vs
+    return matrix @ get_bone_offset_matrix(bone)
 
-    # Rotation offsets
-    rot_x = 0.0 if b_props.ignore_rotation_offset else b_props.export_rotation_offset_x
-    rot_y = 0.0 if b_props.ignore_rotation_offset else b_props.export_rotation_offset_y
-    rot_z = 0.0 if b_props.ignore_rotation_offset else b_props.export_rotation_offset_z
 
-    rot_offset_matrix = (
-        mathutils.Matrix.Rotation(rot_z, 4, 'Z') @ # type: ignore
-        mathutils.Matrix.Rotation(rot_y, 4, 'Y') @ # type: ignore
-        mathutils.Matrix.Rotation(rot_x, 4, 'X')  # type: ignore
-    )
+_SCENE_WIDE_MODIFIERS = {'COLLISION', 'DYNAMIC_PAINT', 'FLUID'}
 
-    # Location offsets
-    loc_x = 0.0 if b_props.ignore_location_offset else b_props.export_location_offset_x
-    loc_y = 0.0 if b_props.ignore_location_offset else b_props.export_location_offset_y
-    loc_z = 0.0 if b_props.ignore_location_offset else b_props.export_location_offset_z
 
-    loc_offset_matrix = mathutils.Matrix.Translation((loc_x, loc_y, loc_z))
+def _referenced_ids(owners):
+    uses = {}
+    for item, users in bpy.data.user_map().items():
+        for user in users:
+            uses.setdefault(user, []).append(item)
+    found = set(owners)
+    pending = list(owners)
+    while pending:
+        for item in uses.get(pending.pop(), ()):
+            if item not in found and not isinstance(item, bpy.types.Scene):
+                found.add(item)
+                pending.append(item)
+    return found
 
-    # Translation after rotation
-    offset_matrix = loc_offset_matrix @ rot_offset_matrix
 
-    # Apply offsets in bone space
-    return matrix @ offset_matrix
+def _affects_physics(obj):
+    return (obj.rigid_body is not None or (obj.field is not None and obj.field.type != 'NONE')
+            or any(modifier.type in _SCENE_WIDE_MODIFIERS for modifier in obj.modifiers))
+
+
+@contextlib.contextmanager
+def unused_meshes_hidden(context, armatures):
+    """Hide meshes that cannot affect the given armatures while sampling animation frames.
+    Restores both viewport visibility and per-view-layer selection afterwards."""
+    owners = [a for a in armatures if a is not None]
+    needed = _referenced_ids(owners) if owners else set()
+    hidden = {obj for obj in context.view_layer.objects if obj.type == 'MESH' and not obj.hide_viewport
+              and obj not in needed and not _affects_physics(obj)}
+    selected = [(obj, layer) for scene in bpy.data.scenes for layer in scene.view_layers
+                for obj in layer.objects if obj in hidden and obj.select_get(view_layer=layer)]
+    try:
+        for obj in hidden:
+            obj.hide_viewport = True
+        yield
+    finally:
+        for obj in hidden:
+            obj.hide_viewport = False
+        for obj, layer in selected:
+            obj.select_set(True, view_layer=layer)
 
 
 def retarget_rest_pose(arm, bone_names, mutate, post=None) -> None:

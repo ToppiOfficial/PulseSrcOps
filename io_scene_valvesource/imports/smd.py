@@ -161,7 +161,9 @@ def read_frames(ctx, smd, qc=None) -> ParsedFrames | None:
         if smdContinue(line):
             continue
 
-        values = line.split()
+        values = line.split("#", 1)[0].split("//", 1)[0].split()
+        if not values:
+            continue
         if values[0] == "time":
             if out.num_frames > 0 and smd.jobType == REF:
                 ctx.warning(get_id("importer_err_refanim", True).format(smd.jobName))
