@@ -5,7 +5,6 @@ Extracted from readDMX. `ctx` is the importer operator, duck-typed for
 and `properties`.
 """
 
-import os
 import random
 from itertools import chain
 
@@ -17,7 +16,8 @@ from mathutils import Matrix, Vector
 
 from .. import flex, ordered_set
 from ..utils import (REF, ANIM, PHYS, KeyFrame, get_id, BenchMarker,
-                     channelBagForNewActionSlot, find_or_add_material_path)
+                     channelBagForNewActionSlot, find_or_add_material_path,
+                     get_material_path, split_material_path)
 from .prefab import wants_prefab
 
 
@@ -97,17 +97,58 @@ def create_armature(smd, armature_name: str) -> bpy.types.Object:
     return a
 
 
-def get_mesh_material(ctx, smd, mat_name: str) -> tuple[bpy.types.Material, int]:
-    if mat_name:
-        mat_name = truncate_id_name(ctx, mat_name, bpy.types.Material)
-    else:
-        mat_name = "Material"
-
-    md = smd.m.data
+def _find_material(mat_name: str) -> bpy.types.Material | None:
     mat = None
     for candidate in bpy.data.materials:
         if candidate.name == mat_name:
             mat = candidate
+    return mat
+
+
+def _new_material(mat_name: str) -> bpy.types.Material:
+    print(f"- New material: {mat_name}")
+    mat = bpy.data.materials.new(mat_name)
+    mat.diffuse_color = [random.uniform(.4, 1) for _ in range(3)] + [1]
+    return mat
+
+
+def get_dmx_material(ctx, smd, mat_path: str) -> tuple[bpy.types.Material, int]:
+    """Material and slot for a DMX mtlName. The file name names the material; when that name
+    is taken by a material under another folder, the full path is the name instead."""
+    scene = bpy.context.scene
+    folder, name = split_material_path(mat_path)
+    name = truncate_id_name(ctx, name, bpy.types.Material) if name else "Material"
+
+    existing = _find_material(name)
+    current = get_material_path(scene, existing) if existing else ""
+    if current and not folder:
+        return get_mesh_material(ctx, smd, name)
+
+    mat = None
+    if current and current != folder:
+        full_name = f"{folder}/{name}"
+        mat = _find_material(full_name) or _new_material(full_name)
+        # Blender shortens names over its own limit, which would export as a wrong path.
+        if mat.name != full_name:
+            bpy.data.materials.remove(mat)
+            ctx.warning(get_id("importer_warn_material_shared", True).format(full_name, name))
+            return get_mesh_material(ctx, smd, name)
+
+    mat, mat_ind = get_mesh_material(ctx, smd, name, mat)
+    mat.vs.material_path_index = str(find_or_add_material_path(scene, folder))
+    return mat, mat_ind
+
+
+def get_mesh_material(ctx, smd, mat_name: str, mat=None) -> tuple[bpy.types.Material, int]:
+    """Material and slot for a name. Pass mat to only assign a slot to that material."""
+    if mat is None:
+        if mat_name:
+            mat_name = truncate_id_name(ctx, mat_name, bpy.types.Material)
+        else:
+            mat_name = "Material"
+        mat = _find_material(mat_name)
+
+    md = smd.m.data
     if mat:
         if md.materials.get(mat.name):
             for i in range(len(md.materials)):
@@ -118,11 +159,8 @@ def get_mesh_material(ctx, smd, mat_name: str) -> tuple[bpy.types.Material, int]
             md.materials.append(mat)
             mat_ind = len(md.materials) - 1
     else:
-        print(f"- New material: {mat_name}")
-        mat = bpy.data.materials.new(mat_name)
+        mat = _new_material(mat_name)
         md.materials.append(mat)
-        randCol = [random.uniform(.4, 1) for _ in range(3)] + [1]
-        mat.diffuse_color = randCol
         if smd.jobType == PHYS:
             smd.m.display_type = 'SOLID'
         mat_ind = len(md.materials) - 1
@@ -614,16 +652,8 @@ def build_mesh(ctx, smd, imesh, corrective_separator: str = '_'):
     # land in one slot.
     slot_for_face_set: list[int] = []
     for mat_path in imesh.materials:
-        path_index = None
-        if imesh.materials_are_paths:
-            path_index = find_or_add_material_path(bpy.context.scene, os.path.dirname(mat_path))
-            mat_name = os.path.basename(mat_path)
-        else:
-            mat_name = mat_path
-        mat, mat_ind = get_mesh_material(ctx, smd, mat_name)
-        if path_index is not None:
-            mat.vs.material_path_index = str(path_index)
-        slot_for_face_set.append(mat_ind)
+        resolve = get_dmx_material if imesh.materials_are_paths else get_mesh_material
+        slot_for_face_set.append(resolve(ctx, smd, mat_path)[1])
     bench.report("materials")
 
     deform_layer = bm.verts.layers.deform.active

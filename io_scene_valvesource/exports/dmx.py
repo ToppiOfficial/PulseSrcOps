@@ -188,6 +188,9 @@ class DmxWriter:
                 root["combinationOperator"] = combination_operator
                 bench.report("Flex setup")
 
+        if State.compiler > Compiler.STUDIOMDL:
+            self._apply_source2_flex_names()
+
         if self.is_anim:
             ad = self.armature.animation_data
             self._write_animation_list([self._write_clip(self.name, "", ad, bench)])
@@ -195,6 +198,41 @@ class DmxWriter:
             self._write_embedded_animations(bench)
 
         return self._write_out(bench)
+
+    def _apply_source2_flex_names(self):
+        """Give shapes, controllers and rules the names Source 2 gives its morphs. The compiler
+        only cleans the morph, then drops any controller that no longer matches it."""
+        originals = collections.defaultdict(set)
+        for elem in self.dm.elements:
+            if elem.type == "DmeVertexDeltaData":
+                name = clean_source2_name(elem.name)
+                originals[name].add(elem.name)
+                elem.name = name
+        for name, sources in originals.items():
+            if len(sources) > 1:
+                self._warning(get_id("exporter_warn_source2_flex_collision", True).format(
+                    ", ".join(f'"{s}"' for s in sorted(sources)), name))
+
+        operator = self.root.get("combinationOperator")
+        if not operator:
+            return
+
+        def clean_list(elem, key):
+            elem[key] = datamodel.make_array([clean_source2_name(n) for n in elem[key]], str)
+
+        for ctrl in operator["controls"]:
+            ctrl.name = clean_source2_name(ctrl.name)
+            clean_list(ctrl, "rawControlNames")
+        for rule in operator.get("dominators") or ():
+            clean_list(rule, "dominators")
+            clean_list(rule, "suppressed")
+        for target in operator["targets"]:
+            if target.type != "DmeFlexRules":
+                continue
+            for rule in target["deltaStates"]:
+                rule.name = clean_source2_name(rule.name)
+                if rule.get("expr"):
+                    rule["expr"] = re.sub(r'\w+', lambda m: clean_source2_name(m.group()), rule["expr"])
 
     def _array(self, values, kind):
         return _make_array(values, kind, not State.use_kv2)
@@ -663,7 +701,7 @@ class DmxWriter:
         if len(ob.material_slots) > material_index:
             mat_id = ob.material_slots[material_index].material
             if mat_id:
-                mat_name = sanitize_string(mat_id.name, allow_unicode=True)
+                mat_name = sanitize_material_name(mat_id.name)
         if mat_name:
             mu = getattr(self.r, "materials_used", None)
             if mu is not None:
@@ -1028,8 +1066,7 @@ class DmxWriter:
             if not material_elem:
                 materials[mat_name] = material_elem = dm.add_element(mat_name, "DmeMaterial", id=mat_name + "mat")
                 matdata = mat_by_name.get(mat_name)
-                mat_path = get_material_path(bpy.context.scene, matdata)
-                material_elem["mtlName"] = os.path.join(mat_path, mat_name).replace("\\", "/")
+                material_elem["mtlName"] = get_material_export_path(bpy.context.scene, matdata, mat_name)
 
             face_set = dm.add_element(mat_name, "DmeFaceSet", id=bake.name + mat_name + "faces")
             face_sets[mat_name] = face_set

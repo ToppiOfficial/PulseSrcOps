@@ -474,7 +474,7 @@ class SmdWriter:
         if len(ob.material_slots) > material_index:
             mat_id = ob.material_slots[material_index].material
             if mat_id:
-                mat_name = sanitize_string(mat_id.name, allow_unicode=True)
+                mat_name = sanitize_material_name(mat_id.name)
         if mat_name:
             mu = getattr(self.r, "materials_used", None)
             if mu is not None:

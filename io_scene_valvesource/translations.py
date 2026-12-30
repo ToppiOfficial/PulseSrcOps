@@ -473,6 +473,10 @@ _data = {
         'en': "Source 2 no longer supports SMD.",
         'ja': "Source 2はSMDをサポートしていません",
     },
+    'exporter_warn_source2_flex_collision': {
+        'en': "Source 2 names the shapes {0} all \"{1}\" and keeps only one of them. Give them names that differ in plain letters or numbers",
+        'ja': "Source 2ではシェイプ{0}の名前がすべて「{1}」になり、1つしか残りません。半角英数字で異なる名前を付けてください",
+    },
     'exporter_warn_unicode': {
         'en': "Name of {0} \"{1}\" contains Unicode characters. This may not compile correctly!",
         'ja': "{0}「{1}」の名前はUnicode文字を含んでいます。正常にコンパイルされない可能性があります。",
@@ -801,6 +805,10 @@ _data = {
     'importer_err_namelength': {
         'en': "{0} name \"{1}\" is too long to import. Truncating to \"{2}\"",
         'ja': "{0}の名前「{1}」はインポートには長すぎます。「{2}」に切り詰めます",
+    },
+    'importer_warn_material_shared': {
+        'en': "\"{0}\" is too long to be a material name in this Blender version. Its faces use the existing material \"{1}\", which exports under a different path",
+        'ja': "「{0}」はこのBlenderバージョンのマテリアル名には長すぎます。該当する面は、別のパスで書き出される既存のマテリアル「{1}」を使用します",
     },
     'importer_err_noanimationbones': {
         'en': "No bones imported for animation {0}",
@@ -1495,8 +1503,8 @@ _data = {
         'ja': "ボーン名の CJK (中国語/日本語/韓国語) 文字を保持します。その他の不正な文字はサニタイズされます。Source 2 エクスポートはこの設定に関わらず常に厳格な Source 2 名を強制します",
     },
     'force_source2_bone_sanitize_tip': {
-        'en': "Apply Source 2 bone name sanitization even when exporting for Source 1. Strips dots and non-ASCII characters (except preserved prefixes below), so e.g. 'Bone.001' becomes 'Bone_001'",
-        'ja': "Source 1 へのエクスポート時でも Source 2 のボーン名サニタイズを適用します。ドットや非 ASCII 文字を除去し (下記の保持プレフィックスを除く)、例として 'Bone.001' は 'Bone_001' になります",
+        'en': "Apply Source 2 bone name sanitization even when exporting for Source 1. Every character except A-Z, a-z, 0-9, _ and @ becomes an underscore (except in preserved prefixes below), so e.g. 'Bone.001' becomes 'Bone_001'. A Japanese or Chinese character becomes three",
+        'ja': "Source 1 へのエクスポート時でも Source 2 のボーン名サニタイズを適用します。A-Z、a-z、0-9、_、@ 以外の文字はアンダースコアになり (下記の保持プレフィックスを除く)、例として 'Bone.001' は 'Bone_001' になります。日本語や中国語の文字は1文字につき3つになります",
     },
     'bone_name_prefixes_title': {
         'en': "Preserved Bone Name Prefixes",
@@ -2367,8 +2375,8 @@ _data = {
         'ja': "シェイプキーの最大値を1、最小値を-1または0に正規化",
     },
     'prop_material_path_index_tip': {
-        'en': "Which of the scene's material paths this material is exported under",
-        'ja': "このマテリアルの書き出しに使用するシーンのマテリアルパス",
+        'en': "Which of the scene's material paths this material is exported under. Not used when the material name already contains a folder",
+        'ja': "このマテリアルの書き出しに使用するシーンのマテリアルパス。マテリアル名にフォルダーが含まれる場合は使用されません",
     },
     'prop_override_dmx_export_path_tip': {
         'en': "Override the material path written into DMX for this material",

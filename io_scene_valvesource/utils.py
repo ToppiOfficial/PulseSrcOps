@@ -331,6 +331,20 @@ def get_material_path(scene, matdata = None) -> str:
     return paths[index].path
 
 
+def split_material_path(path: str) -> tuple[str, str]:
+    """Split a material name or mtlName into its folder and file name."""
+    folder, _, name = path.strip().replace('\\', '/').strip('/').rpartition('/')
+    return folder.rstrip('/'), name
+
+
+def get_material_export_path(scene, matdata, mat_name: str) -> str:
+    """Full DMX path for a cleaned material name. A name that has its own folder is already
+    complete, so the material's assigned path is not added to it."""
+    if '/' in mat_name:
+        return mat_name
+    return os.path.join(get_material_path(scene, matdata), mat_name).replace("\\", "/")
+
+
 def find_or_add_material_path(scene, path: str) -> int:
     """Index of path in scene.vs.material_paths, appending it if it isn't there yet."""
     path = path.strip().replace('\\', '/').strip('/')
@@ -1064,7 +1078,8 @@ def update_vmdl_container(container_class: str, nodes: list[keyvalues3.KVNode] |
                           to_clipboard: bool = False) -> keyvalues3.KVDocument | bool:
     """
     Insert or update node(s) into a container inside a KV3 RootNode.
-    Folders are overwritten if they exist; other nodes are appended.
+    A node with the same name and class is updated, and its children are replaced only when the
+    new node has some. Other nodes are appended.
 
     Args:
         container_class: _class of container (e.g., "JiggleBoneList" or "AnimConstraintList"/"ScratchArea").
@@ -1118,14 +1133,15 @@ def update_vmdl_container(container_class: str, nodes: list[keyvalues3.KVNode] |
     for node in nodes:
         node_name = node.properties.get("name")
         if node_name:
-            existing = next(
-                (c for c in container.children if c.properties.get("name") == node_name and c.properties.get("_class") == node.properties.get("_class")),
-                None
-            )
+            node_class = node.properties.get("_class")
+            # Attachments can be sorted into folders in ModelDoc.
+            existing = container.get(recursive=node_class == "Attachment", _class=node_class, name=node_name)
             if existing:
-                existing.children.clear()
-                for child in node.children:
-                    existing.add_child(child)
+                # These two have no Blender setting, so values set in ModelDoc stay.
+                existing.properties.update({k: v for k, v in node.properties.items()
+                                            if k not in ("weight", "ignore_rotation")})
+                if node.children:
+                    existing.children = list(node.children)
                 continue
 
         container.add_child(node)
@@ -1580,24 +1596,39 @@ def get_prefix_shortcut_map() -> dict:
                 result[sc] = p if '.' in p else p + "."
     return result
 
-def sanitize_string(data: typing.Union[str, list], allow_unicode: bool = False, force_source2: bool = False, no_sanitize: bool = False) -> typing.Union[str, list]:
+def clean_source2_name(name: str) -> str:
+    """Source 2's own rule for bones and morphs: each UTF-8 byte outside A-Z, a-z, 0-9, _ and @
+    becomes an underscore, so one Japanese or Chinese character becomes three."""
+    return re.sub(rb'[^A-Za-z0-9_@]', b'_', name.encode('utf-8', 'replace')).decode('ascii')
+
+def get_source2_bone_name(export_name: str) -> str:
+    """Name a bone has once compiled. Prefabs need it because references are matched as written."""
+    name = clean_source2_name(export_name)
+    # ValveBiped is the only prefix the compiler removes, in any letter case.
+    prefix = 'valvebiped_'
+    return name[len(prefix):] or name if name.lower().startswith(prefix) else name
+
+def sanitize_bone_name(name: str, mode: str) -> str:
+    """Clean a bone name for export. mode is the scene's Bone Naming setting; Source 2 exports
+    always use the Source 2 rule."""
+    if State.compiler > Compiler.STUDIOMDL or mode == 'FORCE_S2':
+        prefix = next((p for p in get_preserved_bone_prefixes() if name.startswith(p)), '')
+        return prefix + clean_source2_name(name[len(prefix):]) or 'unnamed'
+    if mode == 'NONE':
+        return name.strip() or 'unnamed'
+    return sanitize_string(name)
+
+def sanitize_string(data: typing.Union[str, list], allow_unicode: bool = False) -> typing.Union[str, list]:
     if isinstance(data, list):
-        return [sanitize_string(item, allow_unicode, force_source2, no_sanitize) for item in data]
+        return [sanitize_string(item, allow_unicode) for item in data]
 
     _data = data.strip()
 
-    # ModelDoc inherited ResourceCompiler's naming rules, so both Source 2 compilers
-    # take the strict ASCII path.
-    strict = (State.compiler > Compiler.STUDIOMDL or force_source2) and not allow_unicode
-
-    # no_sanitize keeps the name verbatim, but strict (Source 2) always wins.
-    if no_sanitize and not strict:
-        return _data or 'unnamed'
+    strict = State.compiler > Compiler.STUDIOMDL and not allow_unicode
 
     pattern = r'[^a-zA-Z0-9_]+' if strict else r'[^\w.]+'
 
-    # Registered prefixes ("ValveBiped." and friends) pass through verbatim on every
-    # compiler - every one accepts the dot namespace, and ModelDoc strips it itself.
+    # Registered prefixes ("ValveBiped." and friends) pass through verbatim.
     matched = next((p for p in get_preserved_bone_prefixes() if _data.startswith(p)), None)
     if matched:
         _data = matched + re.sub(pattern, '_', _data[len(matched):])
@@ -1611,6 +1642,16 @@ def sanitize_string(data: typing.Union[str, list], allow_unicode: bool = False, 
         return 'unnamed'
 
     return _data
+
+def sanitize_material_name(name: str) -> str:
+    """Clean a material's file name. A folder in front of it is a path, so it stays as typed."""
+    folder, base = split_material_path(name)
+    if State.compiler > Compiler.STUDIOMDL:
+        # Source 2 looks the file up as named. It reserves +, the rest cannot be in a file name.
+        base = re.sub(r'["*+:<>?|]', '_', base) or 'unnamed'
+    else:
+        base = sanitize_string(base, allow_unicode=True)
+    return f"{folder}/{base}" if folder else base
 
 def sanitize_string_for_delta(name: str) -> str:
     return ''.join(c for c in name if c.isalnum())
@@ -2078,11 +2119,9 @@ def get_bone_exportname(bone: bpy.types.Bone | bpy.types.PoseBone | None, for_wr
     
     scene = bpy.context.scene
     mode = scene.vs.force_source2_bone_sanitize if scene else 'NONE'
-    force_s2 = mode == 'FORCE_S2'  # strict ASCII
-    no_san = mode == 'NONE'        # verbatim; LIGHT keeps CJK via the default \w path
 
     if arm_prop.ignore_bone_exportnames and not for_write:
-        return sanitize_string(data_bone.name, force_source2=force_s2, no_sanitize=no_san)
+        return sanitize_bone_name(data_bone.name, mode)
 
     def get_bone_side(b: bpy.types.Bone) -> str:
         bone_x = b.matrix_local.to_translation().x
@@ -2116,7 +2155,7 @@ def get_bone_exportname(bone: bpy.types.Bone | bpy.types.PoseBone | None, for_wr
         else:
             final_name = raw_name
 
-        final_name = sanitize_string(final_name, force_source2=force_s2, no_sanitize=no_san)
+        final_name = sanitize_bone_name(final_name, mode)
         export_names[b.name] = final_name
 
     if cache_key is not None:

@@ -265,6 +265,7 @@ def import_hitboxes_from_kv3(kv_doc, armature: 'object') -> 'tuple[int, int, lis
     bone_map_lower = {utils.get_bone_exportname(b).lower(): b for b in armature.data.bones}
     for b in armature.data.bones:
         bone_map_lower.setdefault(b.name.lower(), b)
+        bone_map_lower.setdefault(utils.get_source2_bone_name(utils.get_bone_exportname(b)).lower(), b)
 
     created = 0
     skipped = 0

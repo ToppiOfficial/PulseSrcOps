@@ -10,11 +10,7 @@ from .check import ExportCheck
 
 
 def _s2_prefab_bonename(bone) -> str:
-    # I don't know if ValveBiped. is only stripped or it applies to any with . separator
-    # TODO: Confirm.
-    name = get_bone_exportname(bone)
-    prefix = "ValveBiped."
-    return name[len(prefix):] if name.startswith(prefix) else name
+    return get_source2_bone_name(get_bone_exportname(bone))
 
 
 # Default output filename suffix per prefab type. The full default name is
@@ -440,7 +436,7 @@ class PrefabExporter(bpy.types.Operator, ExportCheck):
             seen_bones[bone].append(e)
         sorted_bones = sort_bone_by_hierarchy(bones_for_sort)
 
-        hbset_node = KVNode(_class="HitboxSet", name=sanitize_string(hboxset))
+        hbset_node = KVNode(_class="HitboxSet", name=hboxset)
         for bone in sorted_bones:
             for e in seen_bones[bone]:
                 hbset_node.add_child(KVNode(

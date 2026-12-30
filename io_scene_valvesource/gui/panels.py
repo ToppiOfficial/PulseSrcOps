@@ -1,4 +1,4 @@
-import bpy, math, os
+import bpy, math
 from bpy.types import Panel, UILayout, Collection, PoseBone, Bone, EditBone
 from .. import procbones_sim as _procbones_sim
 from .. import updater as _updater
@@ -12,7 +12,7 @@ from ..utils import (get_id, State, Compiler, ExportFormat, export_formats_by_en
                      sanitize_string_for_delta, _build_dme_ctrl_names, _build_stereo_delta_names,
                      get_dme_renamed_delta_names, get_dme_delta_override_conflicts,
                      get_dme_split_delta_conflicts, get_collection_parent_collection,
-                     is_bypassed_into_parent, get_material_path,
+                     is_bypassed_into_parent, get_material_export_path, sanitize_material_name,
                      embedded_anim_allowed, prefab_mode_is_dme, pulsemodel_vertex_data_enabled,
                      pulsemodel_compiler_enabled)
 from ..flex import AddCorrectiveShapeDrivers, RenameShapesToMatchCorrectiveDrivers, DmxWriteFlexControllers
@@ -1702,8 +1702,8 @@ class SMD_PT_Material(Properties_Panel):
                 box.label(text=get_id("panel_no_material_paths"), icon='INFO')
                 return
             box.prop(active_material.vs, 'material_path_index')
-            resolved = get_material_path(context.scene, active_material)
-            box.label(text=os.path.join(resolved, active_material.name).replace("\\", "/"), icon='FILE_BLANK')
+            box.label(text=get_material_export_path(context.scene, active_material,
+                                                    sanitize_material_name(active_material.name)), icon='FILE_BLANK')
 
 
 class SMD_PT_Empty(Properties_Panel):
